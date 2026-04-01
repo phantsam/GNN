@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual env
+venv/
+.env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data files
+data/
+datasets/
+*.csv
+*.zip
+*.tar.gz
+
+# Models
+*.pt
+*.pth
+*.h5
+*.ckpt
+*.onnx
+
+# Logs
+logs/
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+# Ignore ALL model files
+*.pt
+
+# Ignore data folder completely
+data/
+
+# Optional (if you want more control instead of full data/)
+# data/processed/
+# data/raw/
+# data/splits/
