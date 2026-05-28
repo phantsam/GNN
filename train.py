@@ -1,25 +1,22 @@
-# train.py — PI-HMGNN v2 — ZT EDITION  (v2.2 — three diagnostic-proven fixes)
+# train.py — PI-HMGNN v2 — ZT EDITION  (v2.4 — Power Factor loss + physics bounds)
 # =====================================================================
-# Changes vs v2.1:
+# Changes vs previous version:
 #
-# FIX 1 — Checkpoint on R²(ZT) instead of R²(comb)
-#    Physics diagnostics proved: epoch 90 model is physically better
-#    (high-ZT bias -0.118 vs -0.149, 66% vs 60% within ±0.2) but checkpoint
-#    was being saved at epoch 60 when R²(comb) peaked. Early stopping still
-#    uses R²(comb) for stability — only checkpoint trigger changes.
+# 1. hidden=256 throughout (ALIGNN ablation: saturates at 256)
+#    Full Stage 1+2 rebuild required — old 128-dim checkpoints incompatible
 #
-# FIX 2 — Mott sign constraint on S (soft, 0.02 weight)
-#    Diagnostics showed sign accuracy plateaued at 83-84% throughout training.
-#    S·dos_ef must have the same sign (Mott formula). dos_ef is .detach()ed
-#    so gradient only flows to S_trunk, not back to aux_head. Zero risk to
-#    κ_L gradient path.
+# 2. max_T_cap: 6 → 10
+#    Dataset mean = 10.1 T-points/material. Was wasting 40% of temperature data.
 #
-# FIX 3 — ZT sample reweighting toward high-ZT regime
-#    Diagnostics showed high-ZT bias still -0.118 at epoch 90. High-ZT
-#    samples (ZT > 0.5) get 3× weight. Normalized by sum(w) not count,
-#    so loss scale stays consistent for Kendall weights.
+# 3. Kendall log_sigma clamping: log_sigma.data.clamp_(-5, 5) after each step
+#    Prevents w_ZT from growing unbounded (was reaching 75+ by epoch 130)
 #
-# All v2.1 fixes preserved unchanged.
+# 4. DataParallel for 2× H100
+#    Wraps model after construction, before loading checkpoints
+#    encoder_params / head_params extracted from model.module when wrapped
+#
+# 5. load_checkpoint_filtered force_scales=False by default
+#    Trusts saved scales on resume. Only set True on explicit fresh start.
 #
 # All previous fixes preserved:
 #    - repeat_interleave vectorization
@@ -31,8 +28,7 @@
 #    - Kaiming init on transport trunks
 # =====================================================================
 
-import math
-import os, sys, copy, torch, numpy as np, argparse
+import os, sys, copy, math, torch, numpy as np, argparse
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.optim import AdamW
@@ -317,6 +313,7 @@ def run_epoch_te(model, loader, optimizer, device, encoder_params, head_params,
     ZT_tsteps      = 0
     last_gnorm_enc = 0.0
     last_gnorm_hd  = 0.0
+    total_PF_loss  = 0.0
     first_batch    = True
 
     for batch in loader:
@@ -360,16 +357,13 @@ def run_epoch_te(model, loader, optimizer, device, encoder_params, head_params,
                 print(f"      n-type: {(st_np<0).sum()}  p-type: {(st_np>0).sum()}")
                 print(f"      S_loss={lS.item():.5f}")
 
-        # ── Mott sign constraint: S and dos_ef must share sign ──────
-        # dos_ef is [B] per-material from aux_head. preds["S"] and mS are
-        # [total_T] per-T-step. Must expand dos_ef → [total_T] first.
+        # ── v2.2 Mott sign: S·dos_ef must share sign ──────────────────
+        # dos_ef is [B] per-material — expand to [total_T] via batch.repeats
         dos_ef_pred = preds.get("dos_ef")
         if dos_ef_pred is not None and mS.any():
-            repeats = batch.repeats.to(device)
+            repeats    = batch.repeats.to(device)
             dos_ef_exp = torch.repeat_interleave(dos_ef_pred, repeats)
-            lS_mott = torch.relu(
-                -preds["S"][mS] * dos_ef_exp[mS].detach()
-            ).mean()
+            lS_mott    = torch.relu(-preds["S"][mS] * dos_ef_exp[mS].detach()).mean()
             if torch.isfinite(lS_mott):
                 lS = lS + 0.02 * lS_mott
 
@@ -395,6 +389,32 @@ def run_epoch_te(model, loader, optimizer, device, encoder_params, head_params,
                           f"  mean={lt_np.mean():.2f}")
                     print(f"      sigma_loss={lSig.item():.5f}")
 
+        # ── Power Factor auxiliary loss ──────────────────────────────
+        # PF = S²σ — computable from existing S and sigma targets, no new data.
+        # Couples S_trunk and sigma_trunk directly through a physics equation.
+        # Both S and sigma must be valid (mS and ms masks).
+        # Uses log10 loss: PF spans ~13 decades in TE data.
+        # Coefficient 0.1: auxiliary signal, does not dominate S or ZT losses.
+        lPF = torch.tensor(0.0, device=device)
+        PF_both_mask = mS & ms  # both S and sigma valid
+        if PF_both_mask.any():
+            PF_pred = (preds["S"][PF_both_mask] ** 2
+                       * preds["sigma"][PF_both_mask].clamp(min=1e-30))
+            PF_tgt  = (batch.S_flat[PF_both_mask] ** 2
+                       * batch.sig_flat[PF_both_mask])
+            pf_valid = (PF_pred > 0) & (PF_tgt > 0) & torch.isfinite(PF_tgt)
+            if pf_valid.any():
+                log_pf_pred = torch.log10(PF_pred[pf_valid].clamp(min=1e-30))
+                log_pf_tgt  = torch.log10(PF_tgt[pf_valid])
+                # Physical PF range for TE: log10 in [-12, 1] W/mK²
+                pf_range = (log_pf_tgt >= -12.0) & (log_pf_tgt <= 1.0)
+                if pf_range.any():
+                    lPF = F.huber_loss(log_pf_pred[pf_range],
+                                       log_pf_tgt[pf_range],
+                                       delta=1.0, reduction='mean') * 0.1
+                    if not torch.isfinite(lPF):
+                        lPF = torch.tensor(0.0, device=device)
+
         # ── ZT loss ──────────────────────────────────────────────────
         ZTt = batch.ZT_flat
         ZTp = preds.get("ZT")
@@ -404,9 +424,7 @@ def run_epoch_te(model, loader, optimizer, device, encoder_params, head_params,
                    & (ZTt >= 0) & (ZTt <= 4.0)
                    & (ZTp >= 0))
             if mZT.any():
-                # FIX 3: Upweight high-ZT samples (ZT>0.5 get 3× weight).
-                # Diagnostics showed high-ZT bias still -0.118 at epoch 90.
-                # Normalized by sum(w) so loss scale stays consistent for Kendall.
+                # v2.2: upweight high-ZT samples (ZT>0.5 get 3×)
                 zt_w = 1.0 + 2.0 * (ZTt[mZT] > 0.5).float()
                 zt_w = zt_w / zt_w.sum()
                 lZT = (F.huber_loss(ZTp[mZT], ZTt[mZT],
@@ -445,9 +463,10 @@ def run_epoch_te(model, loader, optimizer, device, encoder_params, head_params,
             step_loss = (prec_ZT  * lZT  + log_sigma_ZT
                        + prec_S   * lS   + log_sigma_S
                        + prec_sig * lSig + log_sigma_sig
-                       + lkL_prior)
+                       + lkL_prior
+                       + lPF)
         else:
-            step_loss = 0.6 * lZT + 0.2 * lS + 0.2 * lSig + lkL_prior
+            step_loss = 0.6 * lZT + 0.2 * lS + 0.2 * lSig + lkL_prior + lPF
 
         if not torch.isfinite(step_loss):
             batches_skip += 1
@@ -468,10 +487,11 @@ def run_epoch_te(model, loader, optimizer, device, encoder_params, head_params,
                 log_sigma_sig.data.clamp_(-2, 2)
                 log_sigma_ZT.data.clamp_(-2, 2)  # max w_ZT=27, was 11013
 
-        total_loss     += lS.item() + lSig.item() + lZT.item()
+        total_loss     += lS.item() + lSig.item() + lZT.item() + lPF.item()
         total_S_loss   += lS.item()
         total_sig_loss += lSig.item()
         total_ZT_loss  += lZT.item()
+        total_PF_loss  += lPF.item()
         batches_ok     += 1
         first_batch     = False
 
@@ -481,6 +501,7 @@ def run_epoch_te(model, loader, optimizer, device, encoder_params, head_params,
         "S_loss":        total_S_loss   / n,
         "sigma_loss":    total_sig_loss / n,
         "ZT_loss":       total_ZT_loss  / n,
+        "PF_loss":       total_PF_loss  / n,
         "batches_ok":    batches_ok,
         "batches_skip":  batches_skip,
         "S_tsteps":      int(S_tsteps),
@@ -599,10 +620,17 @@ def train_stage3(ds_train, ds_val, model, optimizer, scheduler,
     print(f"{'─'*60}")
 
     best_ckpt  = save_path.replace(".pt", "_best.pt")
-    best_r2    = -float("inf")
+    best_r2    = -float("inf")   # tracks best R²(ZT) for checkpointing
+    best_comb  = -float("inf")   # tracks best R²(comb) for early stopping
     best_epoch = 0
     no_imp     = 0
     history    = []
+
+    # v2.3 EMA: activated after EMA_WARMUP epochs, Phase 2 only.
+    # Phase 1 has epochs=20 so EMA_WARMUP=30 means EMA never fires in Phase 1.
+    EMA_WARMUP  = 30
+    EMA_DECAY   = 0.999
+    ema_weights = None
 
     for epoch in range(epochs):
         debug = (epoch % 10 == 0)
@@ -618,6 +646,16 @@ def train_stage3(ds_train, ds_val, model, optimizer, scheduler,
             log_sigma_ZT    = log_sigma_ZT,
         )
         scheduler.step()
+
+        # v2.3: EMA weight update
+        if epoch >= EMA_WARMUP:
+            raw_m = model.module if hasattr(model, 'module') else model
+            cur_sd = {k: v.detach().clone() for k, v in raw_m.state_dict().items()}
+            if ema_weights is None:
+                ema_weights = cur_sd
+            else:
+                ema_weights = {k: EMA_DECAY * ema_weights[k] + (1.0 - EMA_DECAY) * cur_sd[k]
+                               for k in cur_sd}
 
         if (epoch + 1) % 5 == 0 or epoch == 0:
             r2     = run_val_te(model, val_loader, device)
@@ -653,38 +691,62 @@ def train_stage3(ds_train, ds_val, model, optimizer, scheduler,
                   f"S_tsteps={train_stats['S_tsteps']}  "
                   f"ZT_tsteps={train_stats['ZT_tsteps']}  "
                   f"S_MAE={r2['S_MAE_uVK']:.1f}μV/K  "
-                  f"ZT_MAE={r2.get('ZT_MAE', float('nan')):.4f}")
+                  f"ZT_MAE={r2.get('ZT_MAE', float('nan')):.4f}  "
+                  f"PF_loss={train_stats.get('PF_loss', 0.0):.4f}")
 
-            # FIX 1: Save checkpoint when R²(ZT) improves, not R²(comb).
-            # Diagnostics proved epoch-90 model is physically better for SOTA
-            # claim (high-ZT bias, within-±0.2 fraction) despite R²(comb)
-            # having peaked earlier. Early stopping still uses comb for stability.
-            zt_r2 = r2.get("ZT", float('nan'))
-            if not math.isnan(zt_r2) and zt_r2 > best_r2:
-                best_r2    = zt_r2
+            # v2.3: evaluate EMA model too, take whichever has higher R²(ZT)
+            zt_r2     = r2.get("ZT", float('nan'))
+            zt_r2_ema = float('nan')
+            use_ema   = False
+            if ema_weights is not None:
+                raw_m = model.module if hasattr(model, 'module') else model
+                orig_sd = {k: v.detach().clone() for k, v in raw_m.state_dict().items()}
+                raw_m.load_state_dict(ema_weights)
+                r2_ema    = run_val_te(model, val_loader, device)
+                zt_r2_ema = r2_ema.get("ZT", float('nan'))
+                raw_m.load_state_dict(orig_sd)       # always restore
+                if not math.isnan(zt_r2_ema):
+                    print(f"    EMA  R²(ZT)={zt_r2_ema:.3f}  R²(S)={r2_ema['S']:.3f}")
+                    use_ema = (zt_r2_ema > zt_r2)
+
+            best_this = zt_r2_ema if use_ema else zt_r2
+
+            # DECOUPLED: checkpoint on R²(ZT), early stop on R²(comb)
+            # best_r2 tracks best ZT seen (for checkpoint saving)
+            # no_imp tracks comb stagnation (for early stopping)
+            if not math.isnan(best_this) and best_this > best_r2:
+                best_r2    = best_this
                 best_epoch = epoch + 1
-                no_imp     = 0
-                state = model.module.state_dict() if hasattr(model, 'module') else model.state_dict()
-                torch.save(state, best_ckpt)
-                print(f"    ↑ best R²(ZT)={best_r2:.3f} @ epoch {best_epoch} → {best_ckpt}")
+                if use_ema:
+                    torch.save(ema_weights, best_ckpt)
+                    print(f"    ↑ best R²(ZT)={best_r2:.3f} [EMA] @ epoch {best_epoch} → {best_ckpt}")
+                else:
+                    state = model.module.state_dict() if hasattr(model, 'module') else model.state_dict()
+                    torch.save(state, best_ckpt)
+                    print(f"    ↑ best R²(ZT)={best_r2:.3f} @ epoch {best_epoch} → {best_ckpt}")
+
+            # Early stop uses comb (more stable than ZT alone)
+            if comb > best_comb:
+                best_comb = comb
+                no_imp    = 0
             else:
                 no_imp += 5
-                print(f"    → no improvement ({no_imp}/{patience})"
-                      f"  best R²(ZT) was {best_r2:.3f} @ epoch {best_epoch}")
+                print(f"    → no comb improvement ({no_imp}/{patience})"
+                      f"  best R²(ZT)={best_r2:.3f}  best R²(comb)={best_comb:.3f}")
 
             if no_imp >= patience:
                 print(f"\n  ═══ EARLY STOP ═══")
-                print(f"  Best R²(ZT)={best_r2:.3f} @ epoch {best_epoch}")
+                print(f"  Best R²(comb)={best_r2:.3f} @ epoch {best_epoch}")
                 print(f"\n  Full history:")
                 print(f"  {'Ep':>5}  {'R²S':>7}  {'R²σ':>7}  {'R²ZT':>7}  {'R²cb':>7}")
                 for h in history:
-                    mk = " ←" if abs(h[3]-best_r2)<1e-6 else ""
+                    mk = " ←" if abs(h[4]-best_r2)<1e-6 else ""
                     print(f"  {h[0]:>5}  {h[1]:>7.3f}  {h[2]:>7.3f}  {h[3]:>7.3f}  {h[4]:>7.3f}{mk}")
                 break
 
     state = model.module.state_dict() if hasattr(model, 'module') else model.state_dict()
     torch.save(state, save_path)
-    print(f"\n  ✓ Best R²(ZT)={best_r2:.3f}  saved → {best_ckpt}")
+    print(f"\n  ✓ Best R²={best_r2:.3f}  saved → {best_ckpt}")
     return best_r2
 
 
@@ -779,29 +841,10 @@ def main():
     torch.cuda.empty_cache()
 
     # ── Stage 2 — JARVIS pretraining ────────────────────────────────────────
-    s2_ckpt  = "checkpoints/stage2_magpie.pt"
-    s1_ckpt  = "checkpoints/stage1_mp.pt"
+    s2_ckpt = "checkpoints/stage2_magpie.pt"
     if os.path.exists(s2_ckpt):
         print("\n" + "="*60 + "\n  STAGE 2 — SKIPPED (stage2_magpie.pt exists)\n" + "="*60)
-        result = load_checkpoint_filtered(raw_model, s2_ckpt, device)
-        # If stage2 checkpoint is 128-dim (old) but model is 256-dim, most encoder
-        # weights skip. Detect this: if >100 shape mismatches, fall back to stage1.
-        n_skipped_shape = result.get("skipped_shape", 0) if isinstance(result, dict) else 0
-        _tmp_state = torch.load(s2_ckpt, map_location=device, weights_only=False)
-        _n_shape_skip = sum(
-            1 for k in _tmp_state
-            if k in raw_model.state_dict()
-            and _tmp_state[k].shape != raw_model.state_dict()[k].shape
-        )
-        del _tmp_state
-        if _n_shape_skip > 100:
-            print(f"  ⚠ Stage2 checkpoint has {_n_shape_skip} shape mismatches"
-                  f" (likely 128-dim vs 256-dim model).")
-            if os.path.exists(s1_ckpt):
-                print(f"  → Falling back to stage1_mp.pt for encoder weights.")
-                load_checkpoint_filtered(raw_model, s1_ckpt, device)
-            else:
-                print(f"  → No stage1 fallback found — encoder starts from Kaiming.")
+        load_checkpoint_filtered(raw_model, s2_ckpt, device)
     else:
         print("\n" + "="*60 + "\n  STAGE 2 — JARVIS pretraining\n" + "="*60)
         ds2  = TEDataset("data", stage="pretrain_jarvis")
@@ -1016,10 +1059,22 @@ def main():
     for p in encoder_params:
         p.requires_grad = True
 
+    # v2.3: separate kL_trunk into its own param group with 10× lower LR.
+    # Reduces variance in early Phase 2 before Adam m2 stabilizes.
+    raw_model_ref = model.module if hasattr(model, 'module') else model
+    kL_trunk_ids  = set(id(p) for p in raw_model_ref.transport_head.kL_trunk.parameters())
+    kL_p    = [p for p in head_params if id(p) in kL_trunk_ids]
+    other_p = [p for p in head_params if id(p) not in kL_trunk_ids]
+    assert len(kL_p) > 0,    "kL_trunk params not found — check attribute path"
+    assert len(other_p) > 0, "other head params empty"
+    print(f"  kL_trunk params: {sum(p.numel() for p in kL_p):,}  "
+          f"other head params: {sum(p.numel() for p in other_p):,}")
+
     opt3 = AdamW([
-        {"params": encoder_params,                                          "lr": 1e-5},
-        {"params": head_params,                                             "lr": 3e-4},
-        {"params": [log_sigma_S, log_sigma_sig, log_sigma_ZT],             "lr": 1e-3},
+        {"params": encoder_params, "lr": 1e-5},
+        {"params": other_p,        "lr": 3e-4},
+        {"params": kL_p,           "lr": 3e-5},   # 10× smaller — variance reduction for weakly-supervised trunk
+        {"params": [log_sigma_S, log_sigma_sig, log_sigma_ZT], "lr": 1e-3},
     ], weight_decay=5e-4)
     sch3 = CosineAnnealingLR(opt3, T_max=130, eta_min=1e-6)
 
